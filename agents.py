@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dotenv import load_dotenv
 
-from tools import TOOLS, run_tool
+from tools import TOOLS, new_output_dir, run_tool
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -23,7 +23,8 @@ def _print_trace(event: str, detail: str) -> None:
     print(f"[tool] {detail}", file=sys.stderr, flush=True)
 
 
-def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_print_trace) -> str:
+def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_print_trace,
+        output_dir=None, approve_write=None) -> str:
     """Send one question and return the first text reply."""
     if not question.strip():
         raise ValueError("Enter a question.")
@@ -50,8 +51,9 @@ def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_pr
     root = (Path.cwd() if top_level_only else Path(input_dir)).resolve()
     if not root.is_dir():
         raise ValueError("Choose an existing input directory.")
+    output_dir = output_dir or new_output_dir()
     payload = {"model": model, "tools": TOOLS, "messages": [
-        {"role": "system", "content": "For questions about local files, use the read tools to inspect them."},
+        {"role": "system", "content": "For questions about local files, use the file tools to inspect them. For an explicit request to create a file in this directory, use destination=workspace. For a targeted change to existing text, use edit_text. Reopen a successful write or edit using its returned path and source, check it against the request, and report its exact saved_path. If a write is denied, report the denial and stop attempting that write."},
         *(history or []),
         {"role": "user", "content": question},
     ]}
@@ -84,13 +86,27 @@ def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_pr
             try:
                 function = call["function"]
                 name, arguments = function["name"], function["arguments"]
-                trace("call", f"{name} {ascii(arguments)}")
-                result = run_tool(root, name, arguments, top_level_only=top_level_only)
+                if name in ("write_text", "edit_text"):
+                    try:
+                        path = json.loads(arguments)["path"]
+                    except (ValueError, TypeError, KeyError):
+                        path = "(invalid path)"
+                    trace("call", f"{name} {ascii(path)}")
+                else:
+                    trace("call", f"{name} {ascii(arguments)}")
+                result = run_tool(root, name, arguments, top_level_only=top_level_only,
+                                  output_dir=output_dir, approve_write=approve_write)
                 value = json.loads(result)
                 if isinstance(value, list):
                     summary = f"{len(value)} entries"
                 elif "error" in value:
                     summary = f"error {ascii(value['error'])}"
+                elif "matches" in value:
+                    count = len(value["matches"])
+                    more = "+" if value["truncated"] else ""
+                    summary = f"{count}{more} matching lines, {value['skipped_files']} files skipped"
+                elif "bytes" in value:
+                    summary = f"{value['bytes']} bytes saved to {value['saved_path']}"
                 else:
                     summary = f"{len(value['text'])} characters read"
                 trace("result", summary)
@@ -99,7 +115,7 @@ def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_pr
             except (KeyError, TypeError) as exc:
                 raise RuntimeError("Model API returned a malformed tool call.") from exc
     else:
-        raise RuntimeError("Model reached the read-tool turn limit.")
+        raise RuntimeError("Model reached the tool turn limit.")
     if not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Model API returned no answer text.")
     return answer
