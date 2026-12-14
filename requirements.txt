@@ -1,1 +1,2 @@
 python-dotenv>=1,<2
+rich>=13,<16

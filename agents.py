@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -10,13 +11,19 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dotenv import load_dotenv
 
+from tools import TOOLS, run_tool
+
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # Keep credentials and prompts at the configured endpoint.
 
 
-def ask(question: str) -> str:
+def _print_trace(event: str, detail: str) -> None:
+    print(f"[tool] {detail}", file=sys.stderr, flush=True)
+
+
+def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_print_trace) -> str:
     """Send one question and return the first text reply."""
     if not question.strip():
         raise ValueError("Enter a question.")
@@ -39,21 +46,60 @@ def ask(question: str) -> str:
             raise ValueError("Set GEMINI_API_KEY in .env before calling Gemini.")
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    payload = {"model": model, "messages": [{"role": "user", "content": question}]}
-    request = Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-    try:
-        with build_opener(_NoRedirect()).open(request, timeout=120) as response:
-            reply = json.load(response)
-    except HTTPError as exc:
-        raise RuntimeError(f"Model API returned HTTP {exc.code}. Check the endpoint, model, and API key.") from exc
-    except (URLError, OSError, http.client.HTTPException) as exc:
-        raise RuntimeError("Could not reach the model API or finish reading its reply.") from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise RuntimeError("Model API returned invalid JSON.") from exc
-    try:
-        answer = reply["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("Model API returned an unexpected reply format.") from exc
+    top_level_only = input_dir is None
+    root = (Path.cwd() if top_level_only else Path(input_dir)).resolve()
+    if not root.is_dir():
+        raise ValueError("Choose an existing input directory.")
+    payload = {"model": model, "tools": TOOLS, "messages": [
+        {"role": "system", "content": "For questions about local files, use the read tools to inspect them."},
+        *(history or []),
+        {"role": "user", "content": question},
+    ]}
+    for _ in range(32):
+        request = Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
+        try:
+            with build_opener(_NoRedirect()).open(request, timeout=120) as response:
+                reply = json.load(response)
+        except HTTPError as exc:
+            raise RuntimeError(f"Model API returned HTTP {exc.code}. Check the endpoint, model, and API key.") from exc
+        except (URLError, OSError, http.client.HTTPException) as exc:
+            raise RuntimeError("Could not reach the model API or finish reading its reply.") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError("Model API returned invalid JSON.") from exc
+        try:
+            message = reply["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise TypeError
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("Model API returned an unexpected reply format.") from exc
+        calls = message.get("tool_calls")
+        if not calls:
+            answer = message.get("content")
+            break
+        if not isinstance(calls, list):
+            raise RuntimeError("Model API returned unexpected tool calls.")
+        payload["messages"].append({"role": "assistant", "content": message.get("content"),
+                                    "tool_calls": calls})
+        for call in calls:
+            try:
+                function = call["function"]
+                name, arguments = function["name"], function["arguments"]
+                trace("call", f"{name} {ascii(arguments)}")
+                result = run_tool(root, name, arguments, top_level_only=top_level_only)
+                value = json.loads(result)
+                if isinstance(value, list):
+                    summary = f"{len(value)} entries"
+                elif "error" in value:
+                    summary = f"error {ascii(value['error'])}"
+                else:
+                    summary = f"{len(value['text'])} characters read"
+                trace("result", summary)
+                payload["messages"].append({"role": "tool", "tool_call_id": call["id"],
+                                            "content": result})
+            except (KeyError, TypeError) as exc:
+                raise RuntimeError("Model API returned a malformed tool call.") from exc
+    else:
+        raise RuntimeError("Model reached the read-tool turn limit.")
     if not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Model API returned no answer text.")
     return answer
