@@ -4,12 +4,56 @@ import argparse
 import sys
 from pathlib import Path
 
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
+from rich.table import Table
 
 import agents
+
+
+COMMANDS = {
+    "/usage": "Show session token usage and cached input",
+    "/model": "Choose a model, or use /model ID",
+    "/clear": "Start a fresh conversation",
+    "/help": "List commands",
+    "/exit": "Quit the harness",
+}
+
+
+class CommandCompleter(Completer):
+    def get_completions(self, document, complete_event):
+        prefix = document.text_before_cursor.lower()
+        if not prefix.startswith("/") or document.text_after_cursor:
+            return
+        for command, description in COMMANDS.items():
+            if command.startswith(prefix):
+                yield Completion(command, start_position=-len(prefix), display_meta=description)
+
+
+def show_usage(console, responses):
+    if not responses:
+        console.print("No model responses yet this session.")
+        return
+    table = Table(title=f"Session usage ({len(responses)} model responses)")
+    table.add_column("Tokens")
+    table.add_column("Reported sum", justify="right")
+    table.add_column("Responses reporting", justify="right")
+    for label, key in (("Input", "prompt_tokens"), ("Cached input", "cached_tokens"),
+                       ("Output", "completion_tokens"), ("Total", "total_tokens")):
+        values = []
+        for usage in responses:
+            if isinstance(usage, dict):
+                fields = usage.get("prompt_tokens_details") if key == "cached_tokens" else usage
+                value = fields.get(key) if isinstance(fields, dict) else None
+                if type(value) is int and value >= 0:
+                    values.append(value)
+        table.add_row(label, f"{sum(values):,}" if values else "Unreported",
+                      f"{len(values)}/{len(responses)}")
+    console.print(table)
 
 
 def answer_question(question: str, input_dir: Path | None = None) -> int:
@@ -55,8 +99,14 @@ def chat(input_dir: Path | None) -> int:
     workspace.append(f"\nRead access  {scope}", style="dim")
     workspace.append(f"\nOutputs  {output_dir}", style="dim")
     console.print(Panel.fit(workspace, title="AI Harness", border_style="cyan"))
-    console.print("Type a message or /help for commands.", style="dim")
+    console.print("Type a message or / for commands.", style="dim")
+    prompt = None
+    if sys.stdin.isatty() and console.is_terminal:
+        prompt = PromptSession(completer=CommandCompleter(), complete_while_typing=True,
+                               reserve_space_for_menu=len(COMMANDS))
     history = []
+    usage_reports = []
+    session_model = None
 
     def trace(event: str, detail: str) -> None:
         line = Text("  " if event == "result" else "  > ", style="cyan")
@@ -66,15 +116,40 @@ def chat(input_dir: Path | None) -> int:
     while True:
         try:
             console.print()
-            console.rule(style="dim")
-            question = console.input("[bold cyan]> [/]").strip()
+            console.rule(style="dim", characters="─" if prompt else "-")
+            line = prompt.prompt([("bold ansicyan", "> ")]) if prompt else console.input("[bold cyan]> [/]")
+            question = line.strip()
             if not question:
                 continue
             command = question.lower()
             if command == "/exit":
                 return 0
-            if command == "/help":
-                console.print("/clear   Start a fresh conversation\n/exit    Quit the harness")
+            if command in ("/", "/help"):
+                for name, description in COMMANDS.items():
+                    console.print(Text(f"{name:<8} {description}"))
+                continue
+            if command == "/usage":
+                show_usage(console, usage_reports)
+                continue
+            if command.split()[0] == "/model":
+                parts = question.split(maxsplit=1)
+                if len(parts) == 2:
+                    session_model = parts[1]
+                else:
+                    default, models = agents.list_models()
+                    console.print(Text(f"Current model  {session_model or default}"))
+                    if not models:
+                        console.print("Provider listed no models. Use /model ID to select directly.")
+                        continue
+                    for number, model_id in enumerate(models, 1):
+                        console.print(Text(f"{number:>3}  {model_id}"))
+                    selection = console.input("Model number (Enter to keep current): ").strip()
+                    if not selection:
+                        continue
+                    if not selection.isdecimal() or not 1 <= int(selection) <= len(models):
+                        raise ValueError("Choose a number from the model list.")
+                    session_model = models[int(selection) - 1]
+                console.print(Text(f"Session model  {session_model}"))
                 continue
             if command == "/clear":
                 history.clear()
@@ -89,7 +164,8 @@ def chat(input_dir: Path | None) -> int:
                         status.start()
 
                 answer = agents.ask(question, input_dir, history=history, trace=trace,
-                                    output_dir=output_dir, approve_write=approve_write)
+                                    output_dir=output_dir, approve_write=approve_write,
+                                    on_usage=usage_reports.append, model=session_model)
             history.extend([{"role": "user", "content": question},
                             {"role": "assistant", "content": answer}])
             console.print()

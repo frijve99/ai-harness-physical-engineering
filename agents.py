@@ -23,12 +23,7 @@ def _print_trace(event: str, detail: str) -> None:
     print(f"[tool] {detail}", file=sys.stderr, flush=True)
 
 
-def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_print_trace,
-        output_dir=None, approve_write=None) -> str:
-    """Send one question and return the first text reply."""
-    if not question.strip():
-        raise ValueError("Enter a question.")
-
+def api_settings():
     load_dotenv(Path(__file__).with_name(".env"))
     endpoint = os.getenv("HARNESS_API_URL", "").strip()
     model = os.getenv("HARNESS_MODEL", "").strip()
@@ -47,6 +42,45 @@ def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_pr
             raise ValueError("Set GEMINI_API_KEY in .env before calling Gemini.")
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    return endpoint, headers, model
+
+
+def request_json(request):
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=120) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        raise RuntimeError(f"Model API returned HTTP {exc.code}. Check the endpoint, model, and API key.") from exc
+    except (URLError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError("Could not reach the model API or finish reading its reply.") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RuntimeError("Model API returned invalid JSON.") from exc
+
+
+def list_models():
+    endpoint, headers, default = api_settings()
+    url = urlsplit(endpoint)
+    path = url.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        raise ValueError("Model listing requires a /chat/completions endpoint. Use /model ID to select directly.")
+    models_url = url._replace(path=path.removesuffix("/chat/completions") + "/models").geturl()
+    reply = request_json(Request(models_url, headers=headers))
+    if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
+        raise RuntimeError("Provider returned an unexpected model list.")
+    ids = {row["id"] for row in reply["data"] if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    if url.hostname == "generativelanguage.googleapis.com":
+        ids = {name.removeprefix("models/") for name in ids}
+    return default, sorted(ids)
+
+
+def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_print_trace,
+        output_dir=None, approve_write=None, on_usage=None, model=None) -> str:
+    """Send one question and return the first text reply."""
+    if not question.strip():
+        raise ValueError("Enter a question.")
+
+    endpoint, headers, default = api_settings()
+    model = model or default
     top_level_only = input_dir is None
     root = (Path.cwd() if top_level_only else Path(input_dir)).resolve()
     if not root.is_dir():
@@ -59,15 +93,9 @@ def ask(question: str, input_dir: Path | None = None, *, history=None, trace=_pr
     ]}
     for _ in range(32):
         request = Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-        try:
-            with build_opener(_NoRedirect()).open(request, timeout=120) as response:
-                reply = json.load(response)
-        except HTTPError as exc:
-            raise RuntimeError(f"Model API returned HTTP {exc.code}. Check the endpoint, model, and API key.") from exc
-        except (URLError, OSError, http.client.HTTPException) as exc:
-            raise RuntimeError("Could not reach the model API or finish reading its reply.") from exc
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise RuntimeError("Model API returned invalid JSON.") from exc
+        reply = request_json(request)
+        if on_usage is not None and isinstance(reply, dict):
+            on_usage(reply.get("usage"))
         try:
             message = reply["choices"][0]["message"]
             if not isinstance(message, dict):
